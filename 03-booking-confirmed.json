@@ -1,0 +1,49 @@
+{
+ "name": "Strikkly 03 - Cal.com Booking Confirmed",
+ "nodes": [
+  {
+   "id": "2640ce30-15f0-4817-ab90-6a3b3524872d",
+   "name": "Cal.com Webhook",
+   "type": "n8n-nodes-base.webhook",
+   "typeVersion": 2,
+   "position": [
+    0,
+    0
+   ],
+   "parameters": {
+    "httpMethod": "POST",
+    "path": "strikkly-booking",
+    "responseMode": "lastNode"
+   }
+  },
+  {
+   "id": "5c404862-614f-4fa7-aac8-1d42ae47599a",
+   "name": "Mark Booked + Confirm",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    260,
+    0
+   ],
+   "parameters": {
+    "jsCode": "\nconst E = $env;\nconst OFFSETS = [0,5,60,1440,2880,5760,10080,14400,20160];\nconst STEPS = [\n {ch:'sms+email', angle:'instant first reply: thank them, reference their request, ask one qualifying question'},\n {ch:'alert'},\n {ch:'sms', angle:'gentle nudge: still interested? offer to answer any questions'},\n {ch:'sms+email', angle:'next-morning check-in with one helpful tip related to their request'},\n {ch:'sms', angle:'ask one easy question to restart the conversation'},\n {ch:'email', angle:'value email: what happens during the free visit and why it is worth booking'},\n {ch:'sms', angle:'mention the current offer and limited scheduling availability'},\n {ch:'sms', angle:'short, low-pressure check-in'},\n {ch:'sms+email', angle:'polite breakup message: leave the door open, zero pressure'}\n];\nconst sb = (method, path, body, prefer) => this.helpers.httpRequest({method, url:`${E.SUPABASE_URL}/rest/v1/${path}`, headers:{apikey:E.SUPABASE_KEY, Authorization:`Bearer ${E.SUPABASE_KEY}`, 'Content-Type':'application/json', Prefer: prefer||'return=representation'}, body, json:true});\nconst sms = (to, body) => this.helpers.httpRequest({method:'POST', url:`https://api.twilio.com/2010-04-01/Accounts/${E.TWILIO_SID}/Messages.json`, headers:{Authorization:'Basic '+Buffer.from(`${E.TWILIO_SID}:${E.TWILIO_TOKEN}`).toString('base64'), 'Content-Type':'application/x-www-form-urlencoded'}, body:`To=${encodeURIComponent(to)}&From=${encodeURIComponent(E.TWILIO_FROM)}&Body=${encodeURIComponent(body)}`});\nconst mail = (to, subject, html) => this.helpers.httpRequest({method:'POST', url:'https://api.resend.com/emails', headers:{Authorization:`Bearer ${E.RESEND_KEY}`}, body:{from:E.MAIL_FROM, to, subject, html}, json:true});\nconst gem = async (system, contents, json=true) => { const r = await this.helpers.httpRequest({method:'POST', url:`https://generativelanguage.googleapis.com/v1beta/models/${E.GEMINI_MODEL||'gemini-2.5-flash'}:generateContent`, headers:{'x-goog-api-key':E.GEMINI_KEY}, body:{systemInstruction:{parts:[{text:system}]}, contents, generationConfig: json?{responseMimeType:'application/json',temperature:0.4}:{temperature:0.6}}, json:true}); return r.candidates[0].content.parts[0].text; };\nconst log = (lead_id, direction, channel, body) => sb('POST','messages',{lead_id,direction,channel,body},'return=minimal');\nconst norm = p => { const s=String(p||'').trim(), d=s.replace(/\\D/g,''); if(s[0]==='+' && d.length>=10 && d.length<=15) return '+'+d; if(d.length===10) return '+1'+d; if(d.length===11&&d[0]==='1') return '+'+d; return null; };\nconst hourAt = (t,tz) => +new Intl.DateTimeFormat('en-US',{hour:'numeric',hour12:false,timeZone:tz}).format(new Date(t))%24;\nconst quiet = tz => { const h=hourAt(Date.now(),tz); return h<8||h>=21; };\nconst nextOpen = tz => { let t=Date.now(); for(let i=0;i<200;i++){ t+=15*60000; if(hourAt(t,tz)===9) break; } return new Date(t).toISOString(); };\nconst link = (c,l) => `${c.booking_url}?name=${encodeURIComponent(l.name||'')}&email=${encodeURIComponent(l.email||'')}`;\nconst sys = c => `You are the virtual assistant for ${c.name}, a US local business. Tone: ${c.tone}. Services: ${c.services}. Hours: ${c.hours}. Facts: ${c.faqs}. Current offer: ${c.offer}.\nRules: say you are an AI assistant if asked; never invent prices, availability or facts not listed above (say the team will confirm); keep SMS under 300 characters and ask one question at a time; goal is to qualify (service needed, property type, timeline, ZIP) and get them to book; escalate on anger, legal or safety topics, price negotiation, or any request for a human. Never write links yourself.`;\nconst genMsg = async (cfg, lead, angle, ch) => { try { return (await gem(sys(cfg), [{role:'user',parts:[{text:`Lead: ${JSON.stringify({name:lead.name,request:lead.service_interest})}. Write ${ch==='email'?'a short plain-text email body (max 80 words)':'one SMS'} for this goal: ${angle}. Output only the message text.`}]}], false)).trim(); } catch(e) { return `Hi ${lead.name}, this is ${cfg.name}'s assistant. Thanks for reaching out about ${lead.service_interest||'your request'}. What's the best time to chat?`; } };\nconst html = t => t.replace(/\\n/g,'<br>');\n\nconst b = $input.first().json.body || $input.first().json;\nif (b.triggerEvent && b.triggerEvent !== 'BOOKING_CREATED') return [];\nconst p = b.payload || {}; const a = (p.attendees||[])[0] || {}; const email = (a.email||'').toLowerCase();\nconst [cfg] = await sb('GET','business_config?id=eq.1');\nlet lead; if (email) [lead] = await sb('GET',`leads?email=eq.${encodeURIComponent(email)}`);\nif (!lead && a.phoneNumber && norm(a.phoneNumber)) [lead] = await sb('GET',`leads?phone=eq.${encodeURIComponent(norm(a.phoneNumber))}`);\nif (lead) {\n  await sb('PATCH',`leads?id=eq.${lead.id}`,{status:'booked',booked_at:new Date().toISOString(),next_touch_at:null},'return=minimal');\n  if (lead.phone && lead.consent && !lead.opted_out) { const when = new Date(p.startTime).toLocaleString('en-US',{timeZone:lead.timezone||cfg.timezone,dateStyle:'medium',timeStyle:'short'}); const t = `You're confirmed with ${cfg.name} for ${when}. Reply here if you need to change anything.`; await sms(lead.phone,t); await log(lead.id,'out','sms',t); }\n}\nawait mail(cfg.owner_email, `New booking: ${a.name||email}`, `<p>${p.title||'Appointment'} at ${p.startTime}</p>`);\nreturn [{json:{ok:true,matched:!!lead}}];\n"
+   }
+  }
+ ],
+ "connections": {
+  "Cal.com Webhook": {
+   "main": [
+    [
+     {
+      "node": "Mark Booked + Confirm",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  }
+ },
+ "settings": {
+  "executionOrder": "v1"
+ }
+}
